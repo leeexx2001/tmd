@@ -103,7 +103,7 @@ internal/service
 │  - storage.go / sync.go / operation_lock.go / errors.go     │
 ├─────────────────────────────────────────────────────────────┤
 │  internal/downloader (通用下载与原子写入设施)                  │
-│  - downloader.go / file_writer.go / version_manager.go      │
+│  - downloader.go / stall_reader.go / file_writer.go / version_manager.go │
 ├─────────────────────────────────────────────────────────────┤
 │  internal/naming (命名服务)                                  │
 │  - base.go / tweet_naming.go / user_naming.go / list_naming.go │

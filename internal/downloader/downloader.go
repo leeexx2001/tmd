@@ -3,6 +3,8 @@ package downloader
 import (
 	"context"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"sort"
@@ -18,6 +20,10 @@ import (
 const streamThreshold = 10 * 1024 * 1024 // 10MB
 const maxDownloadRetries = 2             // 最大重试次数
 const retryDelay = 2 * time.Second       // 重试间隔
+
+// defaultStallTimeout 是连续收不到任何字节的上限。它约束的是停滞，而不是总时长：
+// 慢速链路下大文件可以一直下完，卡死的连接在 60 秒后被中断并进入重试。
+const defaultStallTimeout = 60 * time.Second
 
 func waitRetryDelay(ctx context.Context, delay time.Duration) error {
 	if ctx == nil {
@@ -42,6 +48,14 @@ type DefaultDownloader struct {
 	fileWriter     FileWriter
 	logger         log.FieldLogger
 	downloadClient *resty.Client // 专用于媒体文件下载的客户端，无 API 鉴权
+	stallTimeout   time.Duration // 连续无数据的判定上限，测试可覆盖
+}
+
+func (d *DefaultDownloader) stallTimeoutOr() time.Duration {
+	if d.stallTimeout > 0 {
+		return d.stallTimeout
+	}
+	return defaultStallTimeout
 }
 
 func newHTTPStatusError(statusCode int, url string) error {
@@ -121,16 +135,23 @@ func NewDownloader(fileWriter FileWriter) *DefaultDownloader {
 //   - 使用对大文件下载友好的超时配置
 //   - 无重试逻辑（由 downloadStream 自行控制）
 //   - 无 Twitter API 错误检查钩子
+//
+// 不设置 http.Client.Timeout：它限制的是「连接 + 读完整响应体」的总时长，
+// 会按带宽把大视频截断（1 GB 在 2 MB/s 下需要 8 分钟）。整体时长由调用方
+// context 决定，传输停滞由 stallTimeoutReader 兜底，TCP 建连、TLS 握手与响应头另有单项超时。
 func newDownloadClient() *resty.Client {
 	c := resty.New()
 	c.SetTransport(&http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
 		MaxIdleConnsPerHost:   100,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		Proxy:                 http.ProxyFromEnvironment,
 	})
-	c.SetTimeout(5 * time.Minute)
 	return c
 }
 
@@ -205,7 +226,17 @@ func (d *DefaultDownloader) getContentLength(req DownloadRequest) (int64, error)
 func (d *DefaultDownloader) downloadBuffer(req DownloadRequest) (*DownloadResult, error) {
 	result := &DownloadResult{}
 
-	r := d.downloadClient.R().SetContext(req.Context)
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 客户端没有总时长上限，缓冲模式同样靠停滞看门狗兜底。
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	r := d.downloadClient.R().
+		SetContext(ctx).
+		SetDoNotParseResponse(true)
 	for k, v := range req.Options.QueryParams {
 		r = r.SetQueryParam(k, v)
 	}
@@ -215,6 +246,11 @@ func (d *DefaultDownloader) downloadBuffer(req DownloadRequest) (*DownloadResult
 		result.Error = err
 		return result, err
 	}
+	if resp.RawResponse == nil || resp.RawResponse.Body == nil {
+		result.Error = fmt.Errorf("no response body")
+		return result, result.Error
+	}
+	defer resp.RawResponse.Body.Close()
 
 	if resp.StatusCode() < 200 || resp.StatusCode() >= 300 {
 		err := newHTTPStatusError(resp.StatusCode(), req.URL)
@@ -227,9 +263,18 @@ func (d *DefaultDownloader) downloadBuffer(req DownloadRequest) (*DownloadResult
 		return result, err
 	}
 
+	body := newStallTimeoutReader(resp.RawResponse.Body, d.stallTimeoutOr(), cancel)
+	defer body.stop()
+
+	data, err := io.ReadAll(body)
+	if err != nil {
+		result.Error = err
+		return result, err
+	}
+
 	writeReq := WriteRequest{
 		Path: req.Destination,
-		Data: resp.Body(),
+		Data: data,
 		Options: WriteOptions{
 			CreateVersion: req.Options.CreateVersion,
 			SkipUnchanged: req.Options.SkipUnchanged,
@@ -272,17 +317,18 @@ func (d *DefaultDownloader) downloadStream(req DownloadRequest, contentLength in
 			return result, err
 		}
 
-		// 检查是否是可重试的错误（文件大小不匹配）
+		// 调用方取消由 waitRetryDelay 提前返回，不必在此重复判断。
 		if result != nil && result.Error != nil {
-			// 如果是最后一次尝试，回退到 Buffer 模式
+			// 最后一次尝试仍失败：直接返回错误。Buffer 模式不校验大小，
+			// 用它兜底只会把截断的文件当成成功写盘。
 			if attempt == maxDownloadRetries {
-				d.logger.Warnf("[downloader] Stream download failed after max retries, fallback to buffer mode%s",
+				d.logger.Warnf("[downloader] Stream download failed after max retries%s",
 					orderedLogFields(req,
 						logField{"attempts", maxDownloadRetries},
 						logField{"url", logging.SanitizeURL(req.URL)},
 						logField{"last_error", logging.RedactError(err)},
 					))
-				return d.downloadBuffer(req)
+				return result, err
 			}
 
 			// 记录重试日志
@@ -312,8 +358,16 @@ func (d *DefaultDownloader) downloadStream(req DownloadRequest, contentLength in
 func (d *DefaultDownloader) doDownloadStream(req DownloadRequest, contentLength int64) (*DownloadResult, error) {
 	result := &DownloadResult{}
 
+	ctx := req.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// 独立子 context：停滞看门狗通过 cancel 打断阻塞中的 Read。
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	r := d.downloadClient.R().
-		SetContext(req.Context).
+		SetContext(ctx).
 		SetDoNotParseResponse(true) // 关键：不自动解析响应体
 
 	for k, v := range req.Options.QueryParams {
@@ -344,9 +398,12 @@ func (d *DefaultDownloader) doDownloadStream(req DownloadRequest, contentLength 
 		return result, err
 	}
 
+	body := newStallTimeoutReader(resp.RawResponse.Body, d.stallTimeoutOr(), cancel)
+	defer body.stop()
+
 	writeReq := WriteRequest{
 		Path:   req.Destination,
-		Reader: resp.RawResponse.Body,
+		Reader: body,
 		Size:   contentLength,
 		Options: WriteOptions{
 			CreateVersion: req.Options.CreateVersion,

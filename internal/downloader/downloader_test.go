@@ -1099,21 +1099,17 @@ func TestDownloader_Download_StreamSizeMismatch(t *testing.T) {
 	}
 
 	result, err := dl.Download(req)
-	// 流式下载失败后回退到 Buffer 模式，应该成功
-	if err != nil {
-		t.Errorf("期望回退到 Buffer 模式后成功，但返回错误: %v", err)
+	// 截断的下载不能靠 Buffer 模式兜底成「成功」：重试耗尽后返回错误
+	if err == nil {
+		t.Fatalf("期望重试耗尽后返回错误，实际 err=nil, result=%+v", result)
 	}
-	if !result.Success {
-		t.Error("期望 Success=true")
+	if result == nil || result.Success {
+		t.Fatalf("期望 Success=false，实际 %+v", result)
 	}
 
-	// 验证文件内容（应该是 Buffer 模式下载的内容）
-	content, err := os.ReadFile(destPath)
-	if err != nil {
-		t.Fatalf("读取文件失败: %v", err)
-	}
-	if string(content) != string(actualContent) {
-		t.Errorf("期望内容 %q, 实际 %q", string(actualContent), string(content))
+	// 不完整文件必须被删除，不能留在下载目录里
+	if _, statErr := os.Stat(destPath); !os.IsNotExist(statErr) {
+		t.Fatalf("不完整文件应被删除，实际 stat err=%v", statErr)
 	}
 }
 
@@ -1677,6 +1673,149 @@ func TestDownloader_DownloadStream_CancelDuringRetryDelay(t *testing.T) {
 	}
 	if attemptCount != 1 {
 		t.Fatalf("expected only one GET attempt before cancellation, got %d", attemptCount)
+	}
+}
+
+func TestDownloader_DownloadStream_StallTimeout(t *testing.T) {
+	// 服务器发出响应头和少量字节后停住：看门狗应在连续无数据后中断连接，
+	// 而不是让整次下载挂死。两个 attempt 都停滞，最终返回停滞错误。
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", streamThreshold+1))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write(make([]byte, 1024))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	tempDir, err := os.MkdirTemp("", "downloader_stall_test")
+	if err != nil {
+		t.Fatalf("创建临时目录失败: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	dl := NewDownloader(NewFileWriter(nil))
+	dl.stallTimeout = 200 * time.Millisecond
+
+	destPath := filepath.Join(tempDir, "stall.bin")
+	req := DownloadRequest{
+		Context:     context.Background(),
+		URL:         server.URL + "/stall.bin",
+		Destination: destPath,
+		Options:     DownloadOptions{},
+	}
+
+	start := time.Now()
+	result, err := dl.Download(req)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, errDownloadStalled) {
+		t.Fatalf("期望 errDownloadStalled，实际 %v", err)
+	}
+	if result == nil || result.Success {
+		t.Fatalf("期望 Success=false，实际 %#v", result)
+	}
+	if elapsed > retryDelay+2*time.Second {
+		t.Fatalf("停滞应在看门狗超时后中断，耗时 %v", elapsed)
+	}
+	if _, statErr := os.Stat(destPath); !os.IsNotExist(statErr) {
+		t.Fatalf("停滞的下载不应留下目标文件，实际 stat err=%v", statErr)
+	}
+}
+
+func TestDownloader_DownloadBuffer_StallTimeout(t *testing.T) {
+	// 小文件 Buffer 模式同样走停滞看门狗：发出部分字节后停住应在 stallTimeout 后中断。
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			w.Header().Set("Content-Length", "4096")
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Length", "4096")
+		w.WriteHeader(http.StatusOK)
+		w.Write(make([]byte, 512))
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	tempDir := t.TempDir()
+	dl := NewDownloader(NewFileWriter(nil))
+	dl.stallTimeout = 150 * time.Millisecond
+
+	destPath := filepath.Join(tempDir, "buffer_stall.bin")
+	result, err := dl.Download(DownloadRequest{
+		Context:     context.Background(),
+		URL:         server.URL + "/buffer_stall.bin",
+		Destination: destPath,
+	})
+
+	if !errors.Is(err, errDownloadStalled) {
+		t.Fatalf("期望 errDownloadStalled，实际 %v", err)
+	}
+	if result == nil || result.Success {
+		t.Fatalf("期望 Success=false，实际 %#v", result)
+	}
+	if _, statErr := os.Stat(destPath); !os.IsNotExist(statErr) {
+		t.Fatalf("停滞的下载不应留下目标文件，实际 stat err=%v", statErr)
+	}
+}
+
+func TestDownloader_DownloadStream_SlowSteadySucceedsBeyondStallTimeout(t *testing.T) {
+	// 持续稳定传输即使总耗时超过 stallTimeout 也不应被误杀。
+	const chunkSize = 1024 * 1024
+	const totalChunks = 11 // 11MB > streamThreshold
+	totalSize := int64(chunkSize * totalChunks)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "HEAD" {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", totalSize))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", totalSize))
+		w.WriteHeader(http.StatusOK)
+		chunk := make([]byte, chunkSize)
+		for i := 0; i < totalChunks; i++ {
+			if _, writeErr := w.Write(chunk); writeErr != nil {
+				return
+			}
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(35 * time.Millisecond):
+			}
+		}
+	}))
+	defer server.Close()
+
+	tempDir := t.TempDir()
+	dl := NewDownloader(NewFileWriter(nil))
+	dl.stallTimeout = 150 * time.Millisecond // 11 * 35ms = ~385ms > 2 * stallTimeout
+
+	destPath := filepath.Join(tempDir, "slow_steady.bin")
+	result, err := dl.Download(DownloadRequest{
+		Context:     context.Background(),
+		URL:         server.URL + "/slow_steady.bin",
+		Destination: destPath,
+	})
+
+	if err != nil {
+		t.Fatalf("持续传输不应失败: %v", err)
+	}
+	if result == nil || !result.Success || result.FileSize != totalSize {
+		t.Fatalf("期望下载成功且大小匹配 %d，实际 %#v", totalSize, result)
 	}
 }
 
