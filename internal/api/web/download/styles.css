@@ -1090,6 +1090,7 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .textarea { min-height: 96px; resize: vertical; }
 .textarea--code { font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; }
 .select { appearance: none; padding-right: 30px; background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%); background-position: calc(100% - 16px) 55%, calc(100% - 11px) 55%; background-size: 5px 5px, 5px 5px; background-repeat: no-repeat; }
+.select--sm { width: auto; min-height: 32px; padding: 5px 28px 5px 10px; font-size: 12.5px; border-radius: var(--radius-xs); }
 
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
 .field-box { min-width: 0; }

@@ -185,3 +185,17 @@ func TestAcquireMigrationLockReclaimsStaleLock(t *testing.T) {
 	require.NoError(t, err)
 	release()
 }
+
+func TestTableExists_CaseInsensitive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "case.db")
+	db, err := Connect(path)
+	require.NoError(t, err)
+	defer db.Close()
+
+	_, err = db.Exec(`CREATE TABLE LegacyUsers (id INTEGER PRIMARY KEY)`)
+	require.NoError(t, err)
+
+	exists, err := tableExists(db, "legacyusers")
+	require.NoError(t, err)
+	assert.True(t, exists)
+}

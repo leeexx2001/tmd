@@ -76,7 +76,7 @@ internal/service
 │  - download_queue│   ┌───────────────────────────────────────────┐
 │  - progress / sse│   │  internal/bot (Bot 运行时与交互/推送引擎)   │
 │  - db/config/    │   │  - bot.go / runtime.go / commands.go       │
-│    cookie/log_*  │   │  - core.go / interactive.go / push.go     │
+│    cookie/log_*  │   │  - interactive.go / push.go / format.go / tracker.go                  │
 │  - scheduler_*   │   │  - format.go / tracker.go                  │
 │  - event_bus.go  │   │  - telegram/discord/feishu/wechat/gotify/pushover │
 └────────┬─────────┘   └───────────────────────────────────────────┘
@@ -255,7 +255,7 @@ tmd/
 `internal/bot` 通过 `bot.Runtime` 接口（由 `internal/api/bot_runtime.go` 实现并注入）访问任务与系统控制面，所有 `internal/bot` 及平台子包（`telegram` / `discord` / `feishu` / `wechat` / `gotify` / `pushover`）均不导入 `internal/api`：
 
 - `internal/bot/runtime.go` / `commands.go` / `format.go`：`Runtime` 接口、`ParseDownloadCommand`、统一文本渲染与命令回复文案；`KindFromString` 与 `NewDownloadRequest` 供 Discord 结构化选项复用。
-- `internal/bot/core.go` / `interactive.go` / `push.go` / `tracker.go`：`InteractiveCore` 与 `PushCore` 封装命令授权、频率限制、去重与生命周期，`TaskTracker` 按会话跟踪任务并在终态一次性 `Drain` 通知。
+- `internal/bot/interactive.go` / `push.go` / `tracker.go`：`InteractiveCore` 与 `PushCore` 封装命令授权、频率限制、去重与生命周期，`TaskTracker` 按会话跟踪任务并在终态一次性 `Drain` 通知。
 - 平台子包仅保留网络协议、Webhook 验签和消息收发。
 
 ### 测试与架构防回归守卫

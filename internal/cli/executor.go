@@ -171,7 +171,7 @@ func Execute(ctx context.Context, args []string, deps *Dependencies) error {
 	case cliTaskModeJSONFolder:
 		log.Infof("[cli] Mode selected mode=json_folder folders=%d", len(cfg.JsonFolderArgs.GetPaths()))
 		if selection.shouldWarnExclusiveMode(cliTaskModeJSONFolder) {
-			log.Warn("[cli] -jsonfolder is exclusive; jsonfile/mark-downloaded/batch/profile will be ignored")
+			log.Warn("[cli] -jsonfolder is exclusive; mark-downloaded/batch/profile will be ignored")
 		}
 		if err := downloadService.JsonFolderDownload(ctx, "cli", cfg.JsonFolderArgs.GetPaths(), cfg.NoRetry, reporter); err != nil {
 			log.Warnf("[cli] Task failed mode=json_folder error=%q", err.Error())

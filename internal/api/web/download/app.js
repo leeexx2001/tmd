@@ -925,9 +925,10 @@
     });
   }
 
-  // multipart 上传不设置 Content-Type，由浏览器自动附加 boundary。
+  // multipart 上传不设置 Content-Type，由浏览器自动附加 boundary；默认不设请求超时以支持大文件上传。
   function upload(path, formData, options) {
-    return fetchWithAuth(path, { method: 'POST', body: formData }, options).then(function (res) {
+    var opts = Object.assign({ timeout: 0 }, options || {});
+    return fetchWithAuth(path, { method: 'POST', body: formData }, opts).then(function (res) {
       return res.text().then(function (text) {
         if (res.ok) return unwrap(parseBody(text));
         throw parseErrorResponse(res, text);

@@ -402,3 +402,147 @@ func TestFetchRetry_RespectsContextCancel(t *testing.T) {
 		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
 	}
 }
+
+func TestFetchRetry_JSONBody401EvictsAndFailsOver(t *testing.T) {
+	setupFastRetryTimers(t)
+
+	t.Run("non-fatal API code in 401 body evicts A and fails over to B", func(t *testing.T) {
+		var aCalls, bCalls atomic.Int32
+		master := newTestClientWithTransport(t, "master_401_nf", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return httpResp(r, http.StatusInternalServerError, `unused`), nil
+		}))
+		cliA := newTestClientWithTransport(t, "accA_401_nf", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			aCalls.Add(1)
+			return httpResp(r, http.StatusUnauthorized, `{"errors":[{"code":135,"message":"Could not authenticate you"}]}`), nil
+		}))
+		cliB := newTestClientWithTransport(t, "accB_401_nf", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			bCalls.Add(1)
+			return httpResp(r, http.StatusOK, `{"data":{"user":{"result":{"__typename":"User","rest_id":"91","core":{"name":"Ok","screen_name":"ok401"},"legacy":{}}}}}`), nil
+		}))
+
+		additionalClientCursor.Store(0)
+		u, uid, err := GetUserByScreenName(context.Background(), master, []*resty.Client{cliA, cliB}, "ok401")
+		if err != nil {
+			t.Fatalf("GetUserByScreenName() error = %v", err)
+		}
+		if uid != 91 || u.ScreenName != "ok401" {
+			t.Fatalf("unexpected user=%+v uid=%d", u, uid)
+		}
+		if aCalls.Load() != 1 || bCalls.Load() != 1 {
+			t.Fatalf("expected A=1 B=1, got A=%d B=%d", aCalls.Load(), bCalls.Load())
+		}
+		if GetClientError(cliA) == nil {
+			t.Fatal("expected cliA to be marked unavailable on JSON 401")
+		}
+	})
+
+	t.Run("retryable API code in 401 body does not loop on A and fails over to B", func(t *testing.T) {
+		var aCalls, bCalls atomic.Int32
+		master := newTestClientWithTransport(t, "master_401_ret", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return httpResp(r, http.StatusInternalServerError, `unused`), nil
+		}))
+		cliA := newTestClientWithTransport(t, "accA_401_ret", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			aCalls.Add(1)
+			return httpResp(r, http.StatusUnauthorized, `{"errors":[{"code":0,"message":"Dependency error"}]}`), nil
+		}))
+		cliB := newTestClientWithTransport(t, "accB_401_ret", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			bCalls.Add(1)
+			return httpResp(r, http.StatusOK, `{"data":{"user":{"result":{"__typename":"User","rest_id":"92","core":{"name":"Ok2","screen_name":"ok402"},"legacy":{}}}}}`), nil
+		}))
+
+		additionalClientCursor.Store(0)
+		u, uid, err := GetUserByScreenName(context.Background(), master, []*resty.Client{cliA, cliB}, "ok402")
+		if err != nil {
+			t.Fatalf("GetUserByScreenName() error = %v", err)
+		}
+		if uid != 92 || u.ScreenName != "ok402" {
+			t.Fatalf("unexpected user=%+v uid=%d", u, uid)
+		}
+		if aCalls.Load() != 1 || bCalls.Load() != 1 {
+			t.Fatalf("expected A=1 B=1, got A=%d B=%d", aCalls.Load(), bCalls.Load())
+		}
+		if GetClientError(cliA) == nil {
+			t.Fatal("expected cliA to be marked unavailable on retryable-code JSON 401")
+		}
+	})
+
+	t.Run("single client terminates immediately on retryable-code JSON 401", func(t *testing.T) {
+		var calls atomic.Int32
+		cli := newTestClientWithTransport(t, "single_401_ret", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return httpResp(r, http.StatusUnauthorized, `{"errors":[{"code":0,"message":"Dependency error"}]}`), nil
+		}))
+
+		_, err := GetLst(context.Background(), cli, 123)
+		if err == nil {
+			t.Fatal("expected error on 401")
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("expected 1 call without resty/outer retry, got %d", calls.Load())
+		}
+		if GetClientError(cli) == nil {
+			t.Fatal("expected single client to be marked unavailable on JSON 401")
+		}
+	})
+}
+
+func TestFetchRetry_TransientAttemptCapAndRateLimitUnbounded(t *testing.T) {
+	setupFastRetryTimers(t)
+	oldCap := fetchMaxTransientAttempts
+	fetchMaxTransientAttempts = 3
+	t.Cleanup(func() { fetchMaxTransientAttempts = oldCap })
+
+	t.Run("single client stops after fetchMaxTransientAttempts on permanent 200 HTML", func(t *testing.T) {
+		var calls atomic.Int32
+		cli := newTestClientWithTransport(t, "single_html", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return httpResp(r, http.StatusOK, `<html><body>proxy error</body></html>`), nil
+		}))
+
+		_, err := GetLst(context.Background(), cli, 123)
+		if !errors.Is(err, ErrInvalidAPIResponse) {
+			t.Fatalf("expected ErrInvalidAPIResponse, got %v", err)
+		}
+		if calls.Load() != 3 {
+			t.Fatalf("calls = %d, want 3", calls.Load())
+		}
+	})
+
+	t.Run("MFQ stops after fetchMaxTransientAttempts on permanent 500", func(t *testing.T) {
+		var calls atomic.Int32
+		master := newTestClientWithTransport(t, "master_500", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return httpResp(r, http.StatusInternalServerError, `Internal Server Error`), nil
+		}))
+
+		_, _, err := GetUserByScreenName(context.Background(), master, nil, "anyone")
+		if err == nil {
+			t.Fatal("expected error on permanent 500")
+		}
+		if calls.Load() != int32(3*6) {
+			// Each outer attempt invokes resty (1 initial + 5 retries = 6 HTTP calls).
+			t.Fatalf("calls = %d, want %d", calls.Load(), 3*6)
+		}
+	})
+
+	t.Run("429 retries exceed fetchMaxTransientAttempts without giving up", func(t *testing.T) {
+		var calls atomic.Int32
+		cli := newTestClientWithTransport(t, "single_429", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if calls.Add(1) <= 5 {
+				return httpResp(r, http.StatusTooManyRequests, `Too Many Requests`), nil
+			}
+			return httpResp(r, http.StatusOK, `{"data":{"list":{"id_str":"77","member_count":1,"name":"RL"}}}`), nil
+		}))
+
+		lst, err := GetLst(context.Background(), cli, 77)
+		if err != nil {
+			t.Fatalf("GetLst() error = %v", err)
+		}
+		if lst.Id != 77 || lst.Name != "RL" {
+			t.Fatalf("unexpected list = %+v", lst)
+		}
+		if calls.Load() != 6 {
+			t.Fatalf("calls = %d, want 6", calls.Load())
+		}
+	})
+}

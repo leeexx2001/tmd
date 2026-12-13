@@ -70,7 +70,7 @@ func tableExists(queryer interface {
 	Get(dest interface{}, query string, args ...interface{}) error
 }, tableName string) (bool, error) {
 	var count int
-	if err := queryer.Get(&count, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?", tableName); err != nil {
+	if err := queryer.Get(&count, "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND LOWER(name)=LOWER(?)", tableName); err != nil {
 		return false, fmt.Errorf("failed to inspect table %q: %w", tableName, err)
 	}
 	return count > 0, nil

@@ -1026,6 +1026,7 @@
   function loadTab(tab) {
     var s = tabState(tab);
     s.loading = true;
+    s.aborted = false;
     s.error = '';
     s.seq += 1;
     var seq = s.seq;
@@ -1040,6 +1041,7 @@
     return T.api.get(TABS[tab].api, buildParams(s), controller ? { signal: controller.signal } : undefined).then(function (res) {
       clearTimer();
       if (s.seq !== seq) return;
+      s.abort = null;
       var rows = (res && res.data) || [];
       if (!Array.isArray(rows)) rows = [];
       s.rows = rows;
@@ -1056,8 +1058,9 @@
     }).catch(function (err) {
       clearTimer();
       if (s.seq !== seq) return;
-      if (err && err.name === 'AbortError' && !timedOut) return;
+      s.abort = null;
       s.loading = false;
+      if (err && err.name === 'AbortError' && !timedOut) return;
       if (err && err.status === 401) return;
       s.error = timedOut ? T.t('common.timeout') : ((err && err.message) || T.t('common.fetchFailed'));
       if (host && st.tab === tab) { renderTable(); renderPager(); }
@@ -1985,7 +1988,13 @@
   function abortInFlight() {
     Object.keys(st.tabs || {}).forEach(function (k) {
       var ts = st.tabs[k];
-      if (ts && ts.abort) { try { ts.abort.abort(); } catch (e) { /* ignore */ } ts.abort = null; }
+      if (!ts) return;
+      var hadPending = !!(ts.abort || ts.loading);
+      if (ts.abort) { try { ts.abort.abort(); } catch (e) { /* ignore */ } ts.abort = null; }
+      if (hadPending) {
+        ts.loading = false;
+        ts.aborted = true;
+      }
     });
   }
 
@@ -2036,6 +2045,7 @@
           window.addEventListener('hashchange', onHashChange);
           var id = tabFromHash();
           if (id && id !== st.tab) switchTab(id, null, { fromHash: true });
+          else if (tabState(st.tab).aborted) loadTab(st.tab);
         },
         canLeave: function () {
           if (!editDirty()) return true;

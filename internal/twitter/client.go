@@ -93,7 +93,9 @@ func newConfiguredClient(authToken string, ct0 string) *resty.Client {
 			setClientCooldown(c, cooldownFromResponse(r))
 		}
 		if err := CheckApiResp(r.Body()); err != nil {
-			if apiErr, ok := err.(*TwitterApiError); ok {
+			if r.StatusCode() == http.StatusUnauthorized {
+				SetClientError(c, err)
+			} else if apiErr, ok := err.(*TwitterApiError); ok {
 				if IsFatalAccountError(apiErr.Code) {
 					SetClientError(c, apiErr)
 				} else if apiErr.Code == ErrExceedPostLimit {
@@ -136,6 +138,9 @@ func newConfiguredClient(authToken string, ct0 string) *resty.Client {
 
 	// 条件 2: Twitter API 错误（包括服务器内部错误）
 	client.AddRetryCondition(func(r *resty.Response, err error) bool {
+		if r != nil && r.StatusCode() == http.StatusUnauthorized {
+			return false
+		}
 		v, ok := err.(*TwitterApiError)
 		if !ok {
 			return false
@@ -371,7 +376,10 @@ func (rateLimiter *rateLimiter) reset(url *url.URL, resp *resty.Response) {
 		return
 	}
 	limit, _ := lim.(*xRateLimit)
-	if limit != nil && limit.Ready {
+	if limit == nil {
+		return
+	}
+	if limit.Ready {
 		if resp != nil && resp.RawResponse != nil && resp.StatusCode() == http.StatusTooManyRequests {
 			if rl := makeRateLimit(resp); rl != nil {
 				rl.Remaining = 0

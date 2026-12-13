@@ -58,13 +58,6 @@ func IsNonRetriableStatusError(err error) bool {
 	return utils.IsStatusCode(err, 403) || utils.IsStatusCode(err, 404)
 }
 
-func logError(err error) string {
-	if err == nil {
-		return ""
-	}
-	return logging.RedactSensitiveText(err.Error())
-}
-
 type logField struct {
 	key   string
 	value interface{}
@@ -107,7 +100,7 @@ func formatLogField(key string, value interface{}) string {
 	case string:
 		return fmt.Sprintf("%s=%q", key, v)
 	case error:
-		return fmt.Sprintf("%s=%q", key, logError(v))
+		return fmt.Sprintf("%s=%q", key, logging.RedactError(v))
 	default:
 		return fmt.Sprintf("%s=%v", key, v)
 	}
@@ -150,7 +143,7 @@ func (d *DefaultDownloader) Download(req DownloadRequest) (*DownloadResult, erro
 		d.logger.Debugf("[downloader] HEAD request failed, fallback to buffer mode%s",
 			orderedLogFields(req,
 				logField{"url", logging.SanitizeURL(req.URL)},
-				logField{"error", logError(err)},
+				logField{"error", logging.RedactError(err)},
 			))
 		return d.downloadBuffer(req)
 	}
@@ -287,7 +280,7 @@ func (d *DefaultDownloader) downloadStream(req DownloadRequest, contentLength in
 					orderedLogFields(req,
 						logField{"attempts", maxDownloadRetries},
 						logField{"url", logging.SanitizeURL(req.URL)},
-						logField{"last_error", logError(err)},
+						logField{"last_error", logging.RedactError(err)},
 					))
 				return d.downloadBuffer(req)
 			}
@@ -298,7 +291,7 @@ func (d *DefaultDownloader) downloadStream(req DownloadRequest, contentLength in
 					logField{"attempt", attempt},
 					logField{"max_retries", maxDownloadRetries},
 					logField{"url", logging.SanitizeURL(req.URL)},
-					logField{"error", logError(err)},
+					logField{"error", logging.RedactError(err)},
 				))
 
 			// 等待一段时间后重试
@@ -385,7 +378,7 @@ func (d *DefaultDownloader) doDownloadStream(req DownloadRequest, contentLength 
 			d.logger.Warnf("[downloader] Incomplete file remove failed%s",
 				orderedLogFields(req,
 					logField{"url", logging.SanitizeURL(req.URL)},
-					logField{"error", logError(removeErr)},
+					logField{"error", logging.RedactError(removeErr)},
 				))
 		}
 

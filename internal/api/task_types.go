@@ -24,11 +24,6 @@ var validTaskStatuses = map[TaskStatus]struct{}{
 	TaskStatusCancelled: {},
 }
 
-func isValidTaskStatus(status TaskStatus) bool {
-	_, ok := validTaskStatuses[status]
-	return ok
-}
-
 type CancelTaskResult string
 
 const (
@@ -80,11 +75,6 @@ var validTaskTypes = map[TaskType]struct{}{
 	TaskTypeBatchDownload:      {},
 	TaskTypeListProfile:        {},
 	TaskTypeRetryAllFailed:     {},
-}
-
-func isValidTaskType(taskType TaskType) bool {
-	_, ok := validTaskTypes[taskType]
-	return ok
 }
 
 // TaskCreateOptions contains metadata that must exist before a task's first

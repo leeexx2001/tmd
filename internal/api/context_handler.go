@@ -15,7 +15,7 @@ type DownloadContextResponse struct {
 	Authenticated            bool                 `json:"authenticated"`
 	APIKeyConfigured         bool                 `json:"api_key_configured"`
 	CookieConfigured         bool                 `json:"cookie_configured"`
-	AdditionalCookieAccounts int                  `json:"additional_cookie_accounts,omitempty"`
+	AdditionalCookieAccounts int                  `json:"additional_cookie_accounts"`
 	ServerShuttingDown       bool                 `json:"server_shutting_down"`
 	MaxDownloadRoutine       int                  `json:"max_download_routine,omitempty"`
 	MaxUserFetchConcurrent   int                  `json:"max_user_fetch_concurrent,omitempty"`

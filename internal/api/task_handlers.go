@@ -284,14 +284,7 @@ func parseCSVFilter[T ~string](raw string, valid map[T]struct{}, lower bool) (ma
 }
 
 func parseTaskStatusFilter(raw string) (map[TaskStatus]struct{}, bool) {
-	valid := map[TaskStatus]struct{}{
-		TaskStatusQueued:    {},
-		TaskStatusRunning:   {},
-		TaskStatusCompleted: {},
-		TaskStatusFailed:    {},
-		TaskStatusCancelled: {},
-	}
-	return parseCSVFilter(raw, valid, false)
+	return parseCSVFilter(raw, validTaskStatuses, false)
 }
 
 // parseTaskStageFilter 按进度阶段过滤。阶段来自 TaskProgress.Stage，只有运行中的
@@ -305,19 +298,7 @@ func parseTaskStageFilter(raw string) (map[string]struct{}, bool) {
 }
 
 func parseTaskTypeFilter(raw string) (map[TaskType]struct{}, bool) {
-	valid := map[TaskType]struct{}{
-		TaskTypeUserDownload:       {},
-		TaskTypeListDownload:       {},
-		TaskTypeFollowingDownload:  {},
-		TaskTypeProfileDownload:    {},
-		TaskTypeMarkDownloaded:     {},
-		TaskTypeJsonFileDownload:   {},
-		TaskTypeJsonFolderDownload: {},
-		TaskTypeBatchDownload:      {},
-		TaskTypeListProfile:        {},
-		TaskTypeRetryAllFailed:     {},
-	}
-	return parseCSVFilter(raw, valid, false)
+	return parseCSVFilter(raw, validTaskTypes, false)
 }
 
 func isTaskSortField(field string) bool {

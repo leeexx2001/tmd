@@ -34,7 +34,7 @@ func resolveGraphQLPath(envKey, defaultQueryID, opName string) string {
 }
 
 // UserMediaPath returns the resolved GraphQL path for UserMedia so callers
-// such as SelectClientMFQ use the exact same rate-limit key as GetMedias.
+// such as SelectClientMFQ and doMFQGet use the exact same rate-limit key as GetMediasWithPool.
 func UserMediaPath() string {
 	return (&userMedia{}).Path()
 }

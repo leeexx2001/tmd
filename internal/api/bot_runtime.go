@@ -42,18 +42,21 @@ func (r *botRuntime) StartDownload(req bot.Request) (bot.TaskSnapshot, error) {
 		task = r.server.taskManager.CreateTask(TaskTypeUserDownload, NewUserDownloadTask(req.Target, flags))
 	}
 
+	initialSnap := taskToBotSnapshot(task)
 	if err := r.server.EnqueueTask(task); err != nil {
 		// 入队失败的任务必须落为 failed，避免长期停留在 queued 状态。
 		r.server.taskManager.SetTaskError(task.ID, err)
 		if updated, ok := r.server.taskManager.GetTask(task.ID); ok {
 			return taskToBotSnapshot(updated), err
 		}
-		snap := taskToBotSnapshot(task)
-		snap.Status = bot.TaskStatusFailed
-		snap.Error = err.Error()
-		return snap, err
+		initialSnap.Status = bot.TaskStatusFailed
+		initialSnap.Error = err.Error()
+		return initialSnap, err
 	}
-	return taskToBotSnapshot(task), nil
+	if snap, ok := r.GetTask(task.ID); ok {
+		return snap, nil
+	}
+	return initialSnap, nil
 }
 
 func (r *botRuntime) GetTask(taskID string) (bot.TaskSnapshot, bool) {

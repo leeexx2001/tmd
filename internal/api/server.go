@@ -122,7 +122,7 @@ func NewServerWithConsoleLogHub(client *resty.Client, additionalClients []*resty
 	if err != nil {
 		log.Warnf("[scheduler] Initialize failed path=%q error=%q", logging.Path(schedulesPath), err.Error())
 	} else {
-		sched.OnStatusChange = s.handleScheduleStatusChange
+		sched.SetOnStatusChange(s.handleScheduleStatusChange)
 		s.scheduler = sched
 	}
 

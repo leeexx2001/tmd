@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	fetchRetryBaseBackoff = 2 * time.Second
-	fetchRetryMaxBackoff  = 60 * time.Second
+	fetchRetryBaseBackoff     = 2 * time.Second
+	fetchRetryMaxBackoff      = 60 * time.Second
+	fetchMaxTransientAttempts = 10
 )
 
 func sleepContext(ctx context.Context, d time.Duration) error {
@@ -52,7 +53,11 @@ func validateGraphQLResponse(cli *resty.Client, resp *resty.Response) error {
 		return ErrInvalidAPIResponse
 	}
 	if err := CheckApiResp(resp.Body()); err != nil {
-		if apiErr, ok := err.(*TwitterApiError); ok {
+		if resp.StatusCode() == http.StatusUnauthorized {
+			if GetClientError(cli) == nil {
+				SetClientError(cli, err)
+			}
+		} else if apiErr, ok := err.(*TwitterApiError); ok {
 			if IsFatalAccountError(apiErr.Code) {
 				if GetClientError(cli) == nil {
 					SetClientError(cli, apiErr)
@@ -102,6 +107,7 @@ func doSingleClientGet(ctx context.Context, client *resty.Client, rawURL string)
 	endpointPath := endpointPathFromURL(rawURL)
 	backoff := fetchRetryBaseBackoff
 	attempt := 0
+	transientAttempts := 0
 
 	for ctx.Err() == nil {
 		if err := waitClientReady(ctx, client, endpointPath); err != nil {
@@ -129,12 +135,14 @@ func doSingleClientGet(ctx context.Context, client *resty.Client, rawURL string)
 		cooldownRem := clientCooldownRemaining(client)
 		rlWait := rateLimitWaitDuration(client, endpointPath)
 		if cooldownRem > 0 || rlWait > 0 {
+			transientAttempts = 0
 			log.Warnf("[twitter] Request retry scheduled endpoint=%s account=%s attempt=%d wait=%s error=%q",
 				endpointForLog(rawURL), ClientNameForLog(client), attempt, max(cooldownRem, rlWait).Round(time.Millisecond), logging.RedactError(err))
 			continue
 		}
 
-		if errors.Is(err, ErrWouldBlock) || utils.IsStatusCode(err, http.StatusTooManyRequests) {
+		if errors.Is(err, ErrWouldBlock) || utils.IsStatusCode(err, http.StatusTooManyRequests) || isExceedPostLimitError(err) {
+			transientAttempts = 0
 			wait := min(backoff, time.Second)
 			log.Warnf("[twitter] Request retry scheduled endpoint=%s account=%s attempt=%d wait=%s error=%q",
 				endpointForLog(rawURL), ClientNameForLog(client), attempt, wait.Round(time.Millisecond), logging.RedactError(err))
@@ -143,6 +151,13 @@ func doSingleClientGet(ctx context.Context, client *resty.Client, rawURL string)
 			}
 			backoff = min(backoff*2, fetchRetryMaxBackoff)
 			continue
+		}
+
+		transientAttempts++
+		if fetchMaxTransientAttempts > 0 && transientAttempts >= fetchMaxTransientAttempts {
+			log.Warnf("[twitter] Request retry exhausted endpoint=%s account=%s attempts=%d error=%q",
+				endpointForLog(rawURL), ClientNameForLog(client), transientAttempts, logging.RedactError(err))
+			return nil, err
 		}
 
 		log.Warnf("[twitter] Request retry scheduled endpoint=%s account=%s attempt=%d backoff=%s error=%q",
@@ -159,6 +174,7 @@ func doSingleClientGet(ctx context.Context, client *resty.Client, rawURL string)
 func doMFQGet(ctx context.Context, master *resty.Client, additional []*resty.Client, user *User, endpointPath string, rawURL string, stickyClient **resty.Client) ([]byte, error) {
 	backoff := fetchRetryBaseBackoff
 	attempt := 0
+	transientAttempts := 0
 	var lastErr error
 
 	for ctx.Err() == nil {
@@ -195,7 +211,8 @@ func doMFQGet(ctx context.Context, master *resty.Client, additional []*resty.Cli
 
 		lastErr = err
 
-		if isAccountFailoverError(err) || errors.Is(err, ErrWouldBlock) || utils.IsStatusCode(err, http.StatusTooManyRequests) {
+		if GetClientError(cli) != nil || isAccountFailoverError(err) || errors.Is(err, ErrWouldBlock) || utils.IsStatusCode(err, http.StatusTooManyRequests) {
+			transientAttempts = 0
 			if stickyClient != nil {
 				*stickyClient = nil
 			}
@@ -212,6 +229,12 @@ func doMFQGet(ctx context.Context, master *resty.Client, additional []*resty.Cli
 		if IsRetryableAPIError(err) {
 			if stickyClient != nil && (GetClientError(cli) != nil || clientInCooldown(cli)) {
 				*stickyClient = nil
+			}
+			transientAttempts++
+			if fetchMaxTransientAttempts > 0 && transientAttempts >= fetchMaxTransientAttempts {
+				log.Warnf("[twitter] Request retry exhausted endpoint=%s account=%s attempts=%d error=%q",
+					endpointForLog(rawURL), ClientNameForLog(cli), transientAttempts, logging.RedactError(err))
+				return nil, err
 			}
 			log.Warnf("[twitter] Request retry scheduled endpoint=%s account=%s attempt=%d backoff=%s error=%q",
 				endpointForLog(rawURL), ClientNameForLog(cli), attempt, backoff.Round(time.Millisecond), logging.RedactError(err))

@@ -46,11 +46,7 @@ func (s *Server) enqueueTask(task *Task, run func(ctx context.Context, taskID st
 	return nil
 }
 
-// buildAndEnqueueTask admits an existing HTTP task through the same mapper and
-// queue path used by bot, scheduler, and system tasks. It writes a 500/503
-// response on rejection, and callers must return immediately when it is false.
-// Upload variants still build the mapper result directly so they can wrap it
-// with temporary-upload cleanup.
+// writeTaskAdmissionError maps queue admission failures to HTTP 500/503 responses.
 func (s *Server) writeTaskAdmissionError(w http.ResponseWriter, err error) {
 	if errors.Is(err, ErrQueueClosed) {
 		s.writeError(w, http.StatusServiceUnavailable, "Task rejected during shutdown")
@@ -59,6 +55,11 @@ func (s *Server) writeTaskAdmissionError(w http.ResponseWriter, err error) {
 	}
 }
 
+// buildAndEnqueueTask admits an existing HTTP task through the same mapper and
+// queue path used by bot, scheduler, and system tasks. It writes a 500/503
+// response on rejection, and callers must return immediately when it is false.
+// Upload variants still build the mapper result directly so they can wrap it
+// with temporary-upload cleanup.
 func (s *Server) buildAndEnqueueTask(w http.ResponseWriter, task *Task) bool {
 	if err := s.EnqueueTask(task); err != nil {
 		s.writeTaskAdmissionError(w, err)

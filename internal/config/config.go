@@ -153,20 +153,22 @@ func GetFieldDefs() []FieldDef {
 			},
 		},
 		{
-			Name:    "auth_token",
-			EnvName: "TMD_AUTH_TOKEN",
-			Prompt:  "enter auth_token",
-			Default: "",
-			Getter:  func(c *Config) string { return c.Cookie.AuthToken },
-			Setter:  func(c *Config, v string) error { c.Cookie.AuthToken = v; return nil },
+			Name:     "auth_token",
+			EnvName:  "TMD_AUTH_TOKEN",
+			Prompt:   "enter auth_token",
+			Default:  "",
+			Required: true,
+			Getter:   func(c *Config) string { return c.Cookie.AuthToken },
+			Setter:   func(c *Config, v string) error { c.Cookie.AuthToken = v; return nil },
 		},
 		{
-			Name:    "ct0",
-			EnvName: "TMD_CT0",
-			Prompt:  "enter ct0",
-			Default: "",
-			Getter:  func(c *Config) string { return c.Cookie.Ct0 },
-			Setter:  func(c *Config, v string) error { c.Cookie.Ct0 = v; return nil },
+			Name:     "ct0",
+			EnvName:  "TMD_CT0",
+			Prompt:   "enter ct0",
+			Default:  "",
+			Required: true,
+			Getter:   func(c *Config) string { return c.Cookie.Ct0 },
+			Setter:   func(c *Config, v string) error { c.Cookie.Ct0 = v; return nil },
 		},
 		{
 			Name:    "max_download_routine",
@@ -453,7 +455,7 @@ func NormalizeLoadedConf(conf *Config) error {
 	// 规范化 MaxDownloadRoutine：0 表示"使用默认值"；负数归零；超大值截断到上限
 	conf.MaxDownloadRoutine = normalizeInt(conf.MaxDownloadRoutine, 0, 0, MaxDownloadRoutine)
 
-	// 规范化 MaxUserFetchConcurrent：0 表示"使用默认值"；负数归零；低于下限或高于上限时截断
+	// 规范化 MaxUserFetchConcurrent：0 表示"使用默认值"；负数归零；超大值截断到上限
 	conf.MaxUserFetchConcurrent = normalizeInt(conf.MaxUserFetchConcurrent, 0, 0, MaxUserFetchConcurrent)
 
 	// 规范化 MaxFileNameLen：0 表示"使用默认值"；负数归零；低于下限或高于上限时截断

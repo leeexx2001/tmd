@@ -397,7 +397,7 @@
       var queued = status === 'queued';
       var failed = status === 'failed' || status === 'cancelled';
       var progText = queued ? T.t('ticket.waiting') : (progress.total > 0
-        ? T.t('metric.progress', { done: progress.done, total: progress.total })
+        ? T.t('metric.progress', { done: progress.done + progress.failed, total: progress.total })
         : (progress.stage ? T.t('stage.' + progress.stage) === 'stage.' + progress.stage ? progress.stage : T.t('stage.' + progress.stage) : T.statusLabel(status)));
       var bar = running || progress.total > 0
         ? '<span class="metabar' + (progress.percent === null && running ? ' metabar--indeterminate' : '') + '" data-status="' + esc(status) + '"><i style="width:' + (progress.percent === null ? 0 : progress.percent) + '%"></i></span>'
