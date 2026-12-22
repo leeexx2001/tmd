@@ -96,10 +96,10 @@ func itemContentsToUsers(itemContents []gjson.Result) MembersResult {
 func getMembers(ctx context.Context, client *resty.Client, api timelineApi, instsPath string) (*MembersResult, error) {
 	api.SetCursor("")
 	itemContents, err := getTimelineItemContentsTillEnd(ctx, api, client, instsPath)
-	if err != nil {
-		return nil, err
-	}
 	result := itemContentsToUsers(itemContents)
+	if err != nil {
+		return &result, err
+	}
 	return &result, nil
 }
 

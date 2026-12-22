@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -204,7 +205,7 @@ func (s *Server) handleDBUserUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	// 只写显式提供的列：整行写回会与下载中的 SyncUser 并发互相覆盖。
 	if err := database.UpdateUserFields(s.db, id, changes); err != nil {
-		s.dbWriteError(w, err, "UpdateUser")
+		s.writeResourceUpdateError(w, err, "User", "UpdateUser")
 		return
 	}
 
@@ -228,24 +229,28 @@ func (s *Server) handleDBUserDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 先按实体生命周期（staged removal + journal）删除用户实体目录，
-	// 再删用户行；否则 DelUser 直删行会留下无 journal 的孤儿媒体目录。
-	if err := entitypkg.RemoveAllUserEntities(s.db, id); err != nil {
-		s.writeEntityMutationError(w, err, "Entity", "Entity directory already exists", "RemoveUserEntity")
-		return
-	}
-
 	// 链接文件在列表目录里，只删 user_links 行会留下无法追踪的孤儿链接。
-	// 先清理磁盘再删行；任一文件删不掉（被占用）就中止，保持行与文件一致。
-	if _, err := s.removeUserLinkFiles(id); err != nil {
+	// 先把链接文件改名暂存；任一文件被占用/无权限时整体回滚并中止，避免删掉实体后才发现失败。
+	stagedLinks, err := s.stageUserLinkRemovals(id)
+	if err != nil {
 		s.writeEntityMutationError(w, err, "User link", "", "RemoveUserLinkFiles")
 		return
 	}
 
+	// 再按实体生命周期（staged removal + journal）删除用户实体目录，
+	// 最后删用户行；否则 DelUser 直删行会留下无 journal 的孤儿媒体目录。
+	if err := entitypkg.RemoveAllUserEntities(s.db, id); err != nil {
+		rollbackStagedLinkRemovals(stagedLinks)
+		s.writeEntityMutationError(w, err, "Entity", "Entity directory already exists", "RemoveUserEntity")
+		return
+	}
+
 	if err := database.DelUser(s.db, id); err != nil {
+		rollbackStagedLinkRemovals(stagedLinks)
 		s.dbWriteError(w, err, "DelUser")
 		return
 	}
+	commitStagedLinkRemovals(stagedLinks)
 
 	s.writeJSON(w, http.StatusOK, NewSuccessResponse(map[string]interface{}{
 		"message":                "User deleted successfully",
@@ -355,7 +360,7 @@ func (s *Server) handleDBListUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := database.UpdateLst(s.db, lst); err != nil {
-		s.dbWriteError(w, err, "UpdateLst")
+		s.writeResourceUpdateError(w, err, "List", "UpdateLst")
 		return
 	}
 
@@ -885,6 +890,16 @@ func (s *Server) handleDBUserLinkUpdate(w http.ResponseWriter, r *http.Request) 
 			oldPath := userLinkPath(s.db, link)
 			candidate := &database.UserLink{Name: *req.Name, ParentLstEntityId: link.ParentLstEntityId}
 			newPath := userLinkPath(s.db, candidate)
+			// 避免 Linux/POSIX 下 os.Rename 静默覆盖同名链接文件。
+			if oldPath != "" && newPath != "" && !sameFilePath(oldPath, newPath) {
+				if _, statErr := os.Lstat(newPath); statErr == nil {
+					s.writeEntityMutationError(w, fmt.Errorf("%w: user link target %q already exists", entitypkg.ErrPathConflict, newPath), "User link", "User link target already exists", "RenameUserLinkFile")
+					return
+				} else if !os.IsNotExist(statErr) {
+					s.writeEntityMutationError(w, statErr, "User link", "", "RenameUserLinkFile")
+					return
+				}
+			}
 			moved, moveErr := renameUserLinkFile(oldPath, newPath)
 			if moveErr != nil {
 				s.writeEntityMutationError(w, moveErr, "User link", "", "RenameUserLinkFile")
@@ -897,7 +912,7 @@ func (s *Server) handleDBUserLinkUpdate(w http.ResponseWriter, r *http.Request) 
 						log.Errorf("[api] User link rename rollback failed path=%q error=%q", logging.Path(newPath), rollbackErr.Error())
 					}
 				}
-				s.dbWriteError(w, err, "UpdateUserLink")
+				s.writeResourceUpdateError(w, err, "User link", "UpdateUserLink")
 				return
 			}
 			link.Name = *req.Name
@@ -920,18 +935,20 @@ func (s *Server) handleDBUserLinkDelete(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// 先删磁盘链接再删行：删文件失败（被占用/无权限）就保留行，避免孤儿文件。
-	if path := userLinkPath(s.db, link); path != "" {
-		if err := removeUserLinkFile(path); err != nil {
-			s.writeEntityMutationError(w, err, "User link", "", "RemoveUserLinkFile")
-			return
-		}
+	// 暂存删除磁盘链接再删行：删文件失败（被占用/无权限）就保留行，避免孤儿文件；
+	// 数据库删除失败时把链接文件改回原名。
+	staged, err := stageUserLinkRemoval(userLinkPath(s.db, link))
+	if err != nil {
+		s.writeEntityMutationError(w, err, "User link", "", "RemoveUserLinkFile")
+		return
 	}
 
 	if err := database.DelUserLink(s.db, int32(id)); err != nil {
-		s.dbWriteError(w, err, "DelUserLink")
+		rollbackStagedLinkRemovals([]*stagedLinkRemoval{staged})
+		s.writeResourceUpdateError(w, err, "User link", "DelUserLink")
 		return
 	}
+	commitStagedLinkRemovals([]*stagedLinkRemoval{staged})
 
 	s.writeResourceDeleted(w, "User link")
 }

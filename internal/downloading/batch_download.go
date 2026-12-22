@@ -283,9 +283,14 @@ func BatchUserDownload(ctx context.Context, client *resty.Client, db *sqlx.DB, u
 			return
 		}
 		if err != nil {
-			log.Warnf("[batch] User media fetch failed entity=%q error=%q", entityName, err.Error())
-			markUserDone(user.ScreenName)
-			return
+			if len(tweets) == 0 {
+				log.Warnf("[batch] User media fetch failed entity=%q error=%q", entityName, err.Error())
+				markUserDone(user.ScreenName)
+				return
+			}
+			// 分页未完成：保留已拉取的推文并不推进 latest_release_time，
+			// 避免跳过尚未拉到的更早页面。
+			log.Warnf("[batch] User media fetch partial entity=%q fetched=%d error=%q", entityName, len(tweets), err.Error())
 		}
 
 		eid, idErr := ent.Id()
@@ -316,8 +321,10 @@ func BatchUserDownload(ctx context.Context, client *resty.Client, db *sqlx.DB, u
 			}
 		}
 
-		if err := database.UpdateUserEntityTweetStat(db, eid, tweets[0].CreatedAt, user.MediaCount); err != nil {
-			log.Errorf("[batch] Tweet stat update failed entity=%q error=%q", entityName, err.Error())
+		if err == nil {
+			if err := database.UpdateUserEntityTweetStat(db, eid, tweets[0].CreatedAt, user.MediaCount); err != nil {
+				log.Errorf("[batch] Tweet stat update failed entity=%q error=%q", entityName, err.Error())
+			}
 		}
 	}
 

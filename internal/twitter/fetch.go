@@ -227,7 +227,8 @@ func doMFQGet(ctx context.Context, master *resty.Client, additional []*resty.Cli
 		}
 
 		if IsRetryableAPIError(err) {
-			if stickyClient != nil && (GetClientError(cli) != nil || clientInCooldown(cli)) {
+			// 瞬时错误（5xx/超时/非法响应）也应切换到其它可用账号重试，而不是粘在同一个账号上耗尽重试。
+			if stickyClient != nil {
 				*stickyClient = nil
 			}
 			transientAttempts++

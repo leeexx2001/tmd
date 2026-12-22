@@ -136,6 +136,18 @@ func (s *Server) dbWriteError(w http.ResponseWriter, err error, op string) {
 	s.writeError(w, http.StatusInternalServerError, "Database operation failed")
 }
 
+// writeResourceUpdateError 把"读取后记录已被并发删除"的哨兵映射为 404，其余仍按数据库错误返回 500。
+func (s *Server) writeResourceUpdateError(w http.ResponseWriter, err error, resource, operation string) {
+	switch {
+	case errors.Is(err, database.ErrUserNotFound),
+		errors.Is(err, database.ErrLstNotFound),
+		errors.Is(err, database.ErrUserLinkNotFound):
+		s.writeError(w, http.StatusNotFound, resource+" not found")
+	default:
+		s.dbWriteError(w, err, operation)
+	}
+}
+
 // ============ 关联名称查询辅助 ============
 
 // getListName 获取指定 List ID 的名称，查询失败或资源不存在时返回空字符串。

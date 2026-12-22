@@ -1762,3 +1762,44 @@ func TestWriteEntityMutationErrorIdempotentTranslation(t *testing.T) {
 
 	assert.Equal(t, http.StatusNotFound, rr.Code)
 }
+
+func TestHandleDBUserUpdate_ConcurrentDeleteReturnsNotFound(t *testing.T) {
+	server, db := createTestServer(t)
+	defer db.Close()
+
+	require.NoError(t, database.CreateUser(db, &database.User{Id: 1, ScreenName: "u1", Name: "U1", IsAccessible: true}))
+	// 模拟读取后、更新前记录被并发删除：UPDATE 跳过该行，RowsAffected=0。
+	_, err := db.Exec(`CREATE TRIGGER ignore_user_update BEFORE UPDATE ON users BEGIN SELECT RAISE(IGNORE); END`)
+	require.NoError(t, err)
+
+	body, _ := json.Marshal(map[string]interface{}{"name": "Renamed"})
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/db/users/1", bytes.NewReader(body))
+	req.SetPathValue("id", "1")
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+
+	server.handleDBUserUpdate(rr, req)
+
+	assert.Equal(t, http.StatusNotFound, rr.Code)
+	assert.Contains(t, rr.Body.String(), "User not found")
+}
+
+func TestHandleDBListUpdate_ConcurrentDeleteReturnsNotFound(t *testing.T) {
+	server, db := createTestServer(t)
+	defer db.Close()
+
+	require.NoError(t, database.CreateLst(db, &database.Lst{Id: 1, Name: "L1", OwnerUserId: 100}))
+	_, err := db.Exec(`CREATE TRIGGER ignore_list_update BEFORE UPDATE ON lsts BEGIN SELECT RAISE(IGNORE); END`)
+	require.NoError(t, err)
+
+	body, _ := json.Marshal(map[string]interface{}{"name": "Renamed"})
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/db/lists/1", bytes.NewReader(body))
+	req.SetPathValue("id", "1")
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+
+	server.handleDBListUpdate(rr, req)
+
+	assert.Equal(t, http.StatusNotFound, rr.Code)
+	assert.Contains(t, rr.Body.String(), "List not found")
+}

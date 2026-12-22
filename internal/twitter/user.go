@@ -57,7 +57,25 @@ func GetUserByScreenName(ctx context.Context, master *resty.Client, additional [
 		// 所以 uid 可能为 0，调用方需要检查
 		return nil, uid, fmt.Errorf("failed to get user [%s]: %w", cleanName, err)
 	}
+	// following/muting/blocking 等关系字段随查询账号变化。附加账号只用于分担查询压力，
+	// 受保护账号能否下载、是否忽略用户必须以主账号视角为准，因此用主账号重新确认。
+	if sticky != master && userRelationshipNeedsMaster(r) {
+		body, err = doSingleClientGet(ctx, master, u)
+		if err != nil {
+			return nil, uid, fmt.Errorf("failed to get user [%s] via master account: %w", cleanName, err)
+		}
+		r, uid, err = parseUserFromBody(body)
+		if err != nil {
+			return nil, uid, fmt.Errorf("failed to get user [%s] via master account: %w", cleanName, err)
+		}
+	}
 	return r, uid, nil
+}
+
+// userRelationshipNeedsMaster 判断附加账号返回的关系字段是否会改变主账号语义下的决策
+// （受保护账号的可见性/自动关注、静音/屏蔽忽略）。
+func userRelationshipNeedsMaster(u *User) bool {
+	return u.IsProtected || u.Muting || u.Blocking
 }
 
 func parseUserFromBody(body []byte) (*User, uint64, error) {
@@ -277,7 +295,7 @@ func (u *User) GetMediasWithPool(ctx context.Context, master *resty.Client, addi
 		)
 		if err != nil {
 			log.Debugf("[twitter] UserMedia page failed user=%s account=%s error=%q", u.ScreenName, ClientNameForLog(sticky), logging.RedactError(err))
-			return nil, err
+			return results, err
 		}
 
 		currentTweets := itemContentsToTweets(itemContents)
@@ -332,6 +350,7 @@ func FollowUser(ctx context.Context, client *resty.Client, user *User) error {
 	rawURL := "https://x.com/i/api/1.1/friendships/create.json"
 	endpointPath := endpointPathFromURL(rawURL)
 	backoff := fetchRetryBaseBackoff
+	transientAttempts := 0
 
 	for ctx.Err() == nil {
 		if err := waitClientReady(ctx, client, endpointPath); err != nil {
@@ -353,7 +372,15 @@ func FollowUser(ctx context.Context, client *resty.Client, user *User) error {
 			return err
 		}
 		if clientCooldownRemaining(client) > 0 || rateLimitWaitDuration(client, endpointPath) > 0 {
+			// 冷却/限流有明确恢复时间，等待后继续，不计入瞬时失败上限。
+			transientAttempts = 0
 			continue
+		}
+		transientAttempts++
+		if fetchMaxTransientAttempts > 0 && transientAttempts >= fetchMaxTransientAttempts {
+			log.Warnf("[twitter] Follow request retry exhausted user=@%s attempts=%d error=%q",
+				user.ScreenName, transientAttempts, logging.RedactError(err))
+			return err
 		}
 		if sleepErr := sleepContext(ctx, backoff); sleepErr != nil {
 			return sleepErr

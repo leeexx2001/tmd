@@ -3,6 +3,7 @@ package twitter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -256,6 +257,98 @@ func TestGetUserByScreenName_FailoverAndUnavailableSemantics(t *testing.T) {
 		}
 		if IsUserUnavailableError(err) {
 			t.Fatalf("ErrNoAvailableClient must not satisfy IsUserUnavailableError")
+		}
+	})
+}
+
+func TestGetUserByScreenName_RelationshipUsesMasterPerspective(t *testing.T) {
+	setupFastRetryTimers(t)
+
+	userBody := func(protected, following, muting, blocking bool) string {
+		return fmt.Sprintf(`{"data":{"user":{"result":{"__typename":"User","rest_id":"123","core":{"name":"Target","screen_name":"target"},"legacy":{"protected":%t,"following":%t,"muting":%t,"blocking":%t,"media_count":5}}}}}`,
+			protected, following, muting, blocking)
+	}
+
+	t.Run("protected account follows master perspective", func(t *testing.T) {
+		var masterCalls, addCalls atomic.Int32
+		master := newTestClientWithTransport(t, "master_rel", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			masterCalls.Add(1)
+			return httpResp(r, http.StatusOK, userBody(true, true, false, false)), nil
+		}))
+		additional := newTestClientWithTransport(t, "acc_rel", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			addCalls.Add(1)
+			return httpResp(r, http.StatusOK, userBody(true, false, false, false)), nil
+		}))
+
+		additionalClientCursor.Store(0)
+		u, _, err := GetUserByScreenName(context.Background(), master, []*resty.Client{additional}, "target")
+		if err != nil {
+			t.Fatalf("GetUserByScreenName() error = %v", err)
+		}
+		if u.Followstate != FS_FOLLOWING || !u.IsVisiable() {
+			t.Fatalf("expected master following state, got followstate=%v visible=%t", u.Followstate, u.IsVisiable())
+		}
+		if addCalls.Load() != 1 || masterCalls.Load() != 1 {
+			t.Fatalf("expected add=1 master=1, got add=%d master=%d", addCalls.Load(), masterCalls.Load())
+		}
+	})
+
+	t.Run("protected account unfollowed by master stays skipped", func(t *testing.T) {
+		master := newTestClientWithTransport(t, "master_rel2", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return httpResp(r, http.StatusOK, userBody(true, false, false, false)), nil
+		}))
+		additional := newTestClientWithTransport(t, "acc_rel2", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return httpResp(r, http.StatusOK, userBody(true, false, false, false)), nil
+		}))
+
+		additionalClientCursor.Store(0)
+		u, _, err := GetUserByScreenName(context.Background(), master, []*resty.Client{additional}, "target")
+		if err != nil {
+			t.Fatalf("GetUserByScreenName() error = %v", err)
+		}
+		if u.Followstate != FS_UNFOLLOW || u.IsVisiable() {
+			t.Fatalf("expected master unfollow state, got followstate=%v visible=%t", u.Followstate, u.IsVisiable())
+		}
+	})
+
+	t.Run("mute or block from additional is rechecked on master", func(t *testing.T) {
+		master := newTestClientWithTransport(t, "master_rel3", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return httpResp(r, http.StatusOK, userBody(false, false, false, false)), nil
+		}))
+		additional := newTestClientWithTransport(t, "acc_rel3", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return httpResp(r, http.StatusOK, userBody(false, false, true, true)), nil
+		}))
+
+		additionalClientCursor.Store(0)
+		u, _, err := GetUserByScreenName(context.Background(), master, []*resty.Client{additional}, "target")
+		if err != nil {
+			t.Fatalf("GetUserByScreenName() error = %v", err)
+		}
+		if u.Muting || u.Blocking {
+			t.Fatalf("expected master perspective to clear extra-account mute/block")
+		}
+	})
+
+	t.Run("plain public account does not hit master again", func(t *testing.T) {
+		var masterCalls atomic.Int32
+		master := newTestClientWithTransport(t, "master_rel4", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			masterCalls.Add(1)
+			return httpResp(r, http.StatusInternalServerError, `unexpected`), nil
+		}))
+		additional := newTestClientWithTransport(t, "acc_rel4", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return httpResp(r, http.StatusOK, userBody(false, false, false, false)), nil
+		}))
+
+		additionalClientCursor.Store(0)
+		u, _, err := GetUserByScreenName(context.Background(), master, []*resty.Client{additional}, "target")
+		if err != nil {
+			t.Fatalf("GetUserByScreenName() error = %v", err)
+		}
+		if masterCalls.Load() != 0 {
+			t.Fatalf("master calls = %d, want 0", masterCalls.Load())
+		}
+		if u.IsProtected || u.Muting || u.Blocking {
+			t.Fatalf("unexpected relationship flags: %+v", u)
 		}
 	})
 }
@@ -545,4 +638,147 @@ func TestFetchRetry_TransientAttemptCapAndRateLimitUnbounded(t *testing.T) {
 			t.Fatalf("calls = %d, want 6", calls.Load())
 		}
 	})
+}
+
+func TestFollowUser_CapsTransientRetries(t *testing.T) {
+	setupFastRetryTimers(t)
+	oldCap := fetchMaxTransientAttempts
+	fetchMaxTransientAttempts = 2
+	t.Cleanup(func() { fetchMaxTransientAttempts = oldCap })
+
+	var calls atomic.Int32
+	cli := newTestClientWithTransport(t, "follow_cap", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return httpResp(r, http.StatusInternalServerError, `Internal Server Error`), nil
+	}))
+
+	err := FollowUser(context.Background(), cli, &User{Id: 42, ScreenName: "target"})
+	if err == nil {
+		t.Fatal("expected error after transient retry cap")
+	}
+	if calls.Load() != 2*6 {
+		t.Fatalf("calls = %d, want %d", calls.Load(), 2*6)
+	}
+}
+
+func TestMFQTransientErrorFailsOverToHealthyAccount(t *testing.T) {
+	setupFastRetryTimers(t)
+
+	var aCalls, bCalls, masterCalls atomic.Int32
+	master := newTestClientWithTransport(t, "master_transient", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		masterCalls.Add(1)
+		return httpResp(r, http.StatusInternalServerError, `unused`), nil
+	}))
+	cliA := newTestClientWithTransport(t, "acc_transient_a", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		aCalls.Add(1)
+		return httpResp(r, http.StatusInternalServerError, `Internal Server Error`), nil
+	}))
+	cliB := newTestClientWithTransport(t, "acc_transient_b", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		bCalls.Add(1)
+		return httpResp(r, http.StatusOK, `{"data":{"user":{"result":{"__typename":"User","rest_id":"77","core":{"name":"Target","screen_name":"target"},"legacy":{}}}}}`), nil
+	}))
+
+	additionalClientCursor.Store(0)
+	u, uid, err := GetUserByScreenName(context.Background(), master, []*resty.Client{cliA, cliB}, "target")
+	if err != nil {
+		t.Fatalf("GetUserByScreenName() error = %v", err)
+	}
+	if uid != 77 || u.ScreenName != "target" {
+		t.Fatalf("unexpected user=%+v uid=%d", u, uid)
+	}
+	if aCalls.Load() == 0 || bCalls.Load() != 1 {
+		t.Fatalf("expected failover to healthy account B, got A=%d B=%d", aCalls.Load(), bCalls.Load())
+	}
+	if masterCalls.Load() != 0 {
+		t.Fatalf("master calls = %d, want 0", masterCalls.Load())
+	}
+}
+
+func TestGetMediasWithPool_PreservesPartialPagesOnRetryCapExhaustion(t *testing.T) {
+	setupFastRetryTimers(t)
+	oldCap := fetchMaxTransientAttempts
+	fetchMaxTransientAttempts = 1
+	t.Cleanup(func() { fetchMaxTransientAttempts = oldCap })
+
+	pageBody := func(tweetID string, nextCursor string) string {
+		cursorEntry := ""
+		if nextCursor != "" {
+			cursorEntry = `,{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"` + nextCursor + `"}}`
+		}
+		return `{
+			"data":{"user":{"result":{"timeline_v2":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[
+				{"content":{"entryType":"TimelineTimelineItem","itemContent":{"tweet_results":{"result":{
+					"__typename":"Tweet","rest_id":"` + tweetID + `",
+					"legacy":{"created_at":"Mon Jan 02 15:04:05 +0000 2026","full_text":"pic","extended_entities":{"media":[{"type":"photo","media_url_https":"https://pbs.twimg.com/media/` + tweetID + `.jpg"}]}},
+					"core":{"user_results":{"result":{"__typename":"User","rest_id":"1","core":{"name":"Author","screen_name":"author"},"legacy":{}}}}
+				}}}}}
+				` + cursorEntry + `
+			]}]}}}}}
+		}`
+	}
+
+	master := newTestClientWithTransport(t, "master_partial", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		vars := r.URL.Query().Get("variables")
+		if strings.Contains(vars, `"cursor":""`) {
+			return httpResp(r, http.StatusOK, pageBody("501", "c2")), nil
+		}
+		if strings.Contains(vars, `"cursor":"c2"`) {
+			return httpResp(r, http.StatusInternalServerError, `Internal Server Error`), nil
+		}
+		return httpResp(r, http.StatusBadRequest, `unexpected cursor: `+vars), nil
+	}))
+
+	additionalClientCursor.Store(0)
+	u := &User{Id: 1, ScreenName: "author"}
+	tweets, err := u.GetMediasWithPool(context.Background(), master, nil, nil)
+	if err == nil {
+		t.Fatal("expected error after retry cap exhaustion on page 2")
+	}
+	if len(tweets) != 1 || tweets[0].Id != 501 {
+		t.Fatalf("partial page lost: got %d tweets (first id may be 501)", len(tweets))
+	}
+}
+
+func TestGetMembers_PreservesPartialUsersOnRetryCapExhaustion(t *testing.T) {
+	setupFastRetryTimers(t)
+	oldCap := fetchMaxTransientAttempts
+	fetchMaxTransientAttempts = 1
+	t.Cleanup(func() { fetchMaxTransientAttempts = oldCap })
+
+	pageBody := func(nextCursor string) string {
+		cursorEntry := ""
+		if nextCursor != "" {
+			cursorEntry = `,{"content":{"entryType":"TimelineTimelineCursor","cursorType":"Bottom","value":"` + nextCursor + `"}}`
+		}
+		return `{
+			"data":{"list":{"members_timeline":{"timeline":{"instructions":[{"type":"TimelineAddEntries","entries":[
+				{"content":{"entryType":"TimelineTimelineItem","itemContent":{"user_results":{"result":{"__typename":"User","rest_id":"1","core":{"name":"U1","screen_name":"u1"},"legacy":{}}}}}}` + cursorEntry + `
+			]}]}}}}
+		}`
+	}
+
+	var pageCalls atomic.Int32
+	master := newTestClientWithTransport(t, "master_members_partial", "ct0", roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		vars := r.URL.Query().Get("variables")
+		if strings.Contains(vars, `"cursor":""`) {
+			pageCalls.Add(1)
+			return httpResp(r, http.StatusOK, pageBody("cur2")), nil
+		}
+		if strings.Contains(vars, `"cursor":"cur2"`) {
+			return httpResp(r, http.StatusInternalServerError, `Internal Server Error`), nil
+		}
+		return httpResp(r, http.StatusBadRequest, `unexpected cursor: `+vars), nil
+	}))
+
+	lst := &List{Id: 100, Name: "L"}
+	res, err := lst.GetMembers(context.Background(), master)
+	if err == nil {
+		t.Fatal("expected error after retry cap exhaustion on page 2")
+	}
+	if res == nil || len(res.Users) != 1 || res.Users[0].ScreenName != "u1" {
+		t.Fatalf("partial members lost: %+v", res)
+	}
+	if pageCalls.Load() != 1 {
+		t.Fatalf("page1 calls = %d, want 1", pageCalls.Load())
+	}
 }

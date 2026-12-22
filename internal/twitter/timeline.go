@@ -181,7 +181,7 @@ func getTimelineItemContentsTillEnd(ctx context.Context, api timelineApi, client
 	for {
 		page, next, err := getTimelineItemContents(ctx, api, client, instPath)
 		if err != nil {
-			return nil, err
+			return res, err
 		}
 
 		if len(page) == 0 {
