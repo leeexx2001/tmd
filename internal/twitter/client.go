@@ -552,7 +552,8 @@ func ReportRequestCount() {
 	})
 }
 
-var screenNamePattern = regexp.MustCompile(`"screen_name":"(\S+?)"`)
+// x.com/home 将内嵌 JSON 序列化在脚本字符串里，键与值引号带反斜杠转义。
+var screenNamePattern = regexp.MustCompile(`\\?"screen_name\\?":\\?"([^"\\]+)\\?"`)
 
 func extractScreenNameFromHome(home []byte) string {
 	subs := screenNamePattern.FindStringSubmatch(string(home))

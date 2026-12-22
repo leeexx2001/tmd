@@ -312,3 +312,22 @@ func TestParseListWrapsErrResourceUnavailable(t *testing.T) {
 		t.Fatalf("parseList(missing) error = %v, want errors.Is(_, ErrResourceUnavailable)", err)
 	}
 }
+
+func TestExtractScreenNameFromHome(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{name: "escaped embedded json", body: `{\"core\":{\"name\":\"Leex\",\"screen_name\":\"V4268045\"}}`, want: "V4268045"},
+		{name: "plain json", body: `{"screen_name":"alice"}`, want: "alice"},
+		{name: "missing", body: `<html></html>`, want: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := extractScreenNameFromHome([]byte(tt.body)); got != tt.want {
+				t.Fatalf("extractScreenNameFromHome() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
