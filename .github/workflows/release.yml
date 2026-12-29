@@ -59,14 +59,14 @@ jobs:
           done
 
   build:
-    name: Build ${{ matrix.os }} ${{ matrix.arch }}
+    name: Build ${{ matrix.goos }} ${{ matrix.arch }}
     needs: verify
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        goos: [linux, windows, darwin]
         arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@v7
@@ -80,23 +80,21 @@ jobs:
       - name: Build
         shell: bash
         env:
+          GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.arch }}
           CGO_ENABLED: "0"
         run: |
           suffix=""
-          os_name="${{ runner.os }}"
-          case "$os_name" in
-            Windows) os_name="windows"; suffix=".exe" ;;
-            Linux) os_name="linux" ;;
-            macOS) os_name="darwin" ;;
-          esac
-          go build -trimpath -o "bin/tmdp-${os_name}-${{ matrix.arch }}${suffix}" \
+          if [ "$GOOS" = "windows" ]; then
+            suffix=".exe"
+          fi
+          go build -trimpath -o "bin/tmdp-${GOOS}-${GOARCH}${suffix}" \
             -v -ldflags "-w -s -X ${{ env.MODULE }}/internal/api.Version=${{ github.ref_name }}" .
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: binaries-${{ runner.os }}-${{ matrix.arch }}
+          name: binaries-${{ matrix.goos }}-${{ matrix.arch }}
           path: bin/*
           if-no-files-found: error
 
