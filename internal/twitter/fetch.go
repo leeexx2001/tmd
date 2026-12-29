@@ -72,7 +72,10 @@ func validateGraphQLResponse(cli *resty.Client, resp *resty.Response) error {
 	}
 	if err := utils.CheckRespStatus(resp); err != nil {
 		if resp.StatusCode() == http.StatusTooManyRequests {
-			if !clientInCooldown(cli) {
+			if isCloudflareRateLimit(resp) {
+				noteCloudflareRateLimit()
+				err = fmt.Errorf("%w: %w", ErrCloudflareRateLimit, err)
+			} else if !clientInCooldown(cli) {
 				setClientCooldown(cli, cooldownFromResponse(resp))
 			}
 		} else if resp.StatusCode() == http.StatusUnauthorized {
@@ -86,11 +89,12 @@ func validateGraphQLResponse(cli *resty.Client, resp *resty.Response) error {
 	if len(trimmed) == 0 || !gjson.ValidBytes(trimmed) {
 		return ErrInvalidAPIResponse
 	}
+	resetCloudflareBackoffIfRecovered()
 	return nil
 }
 
 func isClientReadyForPath(cli *resty.Client, endpointPath string) bool {
-	if cli == nil || GetClientError(cli) != nil || clientInCooldown(cli) {
+	if cli == nil || GetClientError(cli) != nil || clientInCooldown(cli) || cloudflareCooldownRemaining() > 0 {
 		return false
 	}
 	if endpointPath == "" {
@@ -127,6 +131,10 @@ func doSingleClientGet(ctx context.Context, client *resty.Client, rawURL string)
 		}
 		if GetClientError(client) != nil {
 			return nil, err
+		}
+		if isCloudflareRateLimitError(err) {
+			transientAttempts = 0
+			continue
 		}
 		if !IsRetryableAPIError(err) {
 			return nil, err
@@ -179,9 +187,16 @@ func doMFQGet(ctx context.Context, master *resty.Client, additional []*resty.Cli
 
 	for ctx.Err() == nil {
 		var cli *resty.Client
-		if stickyClient != nil && isClientReadyForPath(*stickyClient, endpointPath) {
-			cli = *stickyClient
-		} else {
+		if stickyClient != nil && *stickyClient != nil {
+			// Cloudflare 1015 是 IP 级限流：等待全局退避后沿用原账号探测，不轮换账号。
+			if err := waitCloudflareCooldown(ctx); err != nil {
+				return nil, err
+			}
+			if isClientReadyForPath(*stickyClient, endpointPath) {
+				cli = *stickyClient
+			}
+		}
+		if cli == nil {
 			cli = SelectClientMFQ(ctx, master, additional, user, endpointPath)
 		}
 		if cli == nil {
@@ -211,6 +226,14 @@ func doMFQGet(ctx context.Context, master *resty.Client, additional []*resty.Cli
 
 		lastErr = err
 
+		if isCloudflareRateLimitError(err) {
+			// IP 级限流对每个账号都一样：保留 sticky、不标记账号冷却，等待全局暂停后原账号重试。
+			transientAttempts = 0
+			log.Debugf("[twitter] Cloudflare IP rate limit (1015) endpoint=%s account=%s; waiting global pause (keep account)",
+				endpointForLog(rawURL), ClientNameForLog(cli))
+			continue
+		}
+
 		if GetClientError(cli) != nil || isAccountFailoverError(err) || errors.Is(err, ErrWouldBlock) || utils.IsStatusCode(err, http.StatusTooManyRequests) {
 			transientAttempts = 0
 			if stickyClient != nil {
@@ -220,7 +243,7 @@ func doMFQGet(ctx context.Context, master *resty.Client, additional []*resty.Cli
 				endpointForLog(rawURL), ClientNameForLog(cli), attempt, logging.RedactError(err))
 
 			isRateLimitErr := utils.IsStatusCode(err, http.StatusTooManyRequests) || isExceedPostLimitError(err)
-			if isRateLimitErr && !clientInCooldown(cli) {
+			if isRateLimitErr && cloudflareCooldownRemaining() <= 0 && !clientInCooldown(cli) {
 				setClientCooldown(cli, defaultClientCooldown)
 			}
 			continue

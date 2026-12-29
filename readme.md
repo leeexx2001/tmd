@@ -1544,7 +1544,7 @@ tmdp -user elonmusk -dbg
 
 | HTTP 状态码             | 错误类型                  | 原因                  | 解决方案                                           |
 | -------------------- | --------------------- | ------------------- | ---------------------------------------------- |
-| **429**              | Too Many Requests     | 触发 Twitter API 速率限制 | 等待 15 分钟自动恢复；或添加备用 Cookie                      |
+| **429**              | Too Many Requests     | Twitter API 限流，或 Cloudflare 1015（出口 IP 被临时限流） | API 429 按响应头等待（默认 60 秒）并自动切账号；Cloudflare 1015 全局退避 30 秒起翻倍、封顶 5 分钟，成功即重置；持续出现时等待或更换代理出口 IP |
 | **401**              | Unauthorized          | Cookie 失效或过期        | 运行 `tmdp -conf` 更新 Cookie                      |
 | **403**              | Forbidden（不可重试）     | 用户受保护且未关注           | 使用 `-auto-follow` / `-follow-members` 或手动关注后重试 |
 | **404**              | Not Found（不可重试）     | 用户不存在/已注销/被封禁       | 检查用户名是否正确；用户可能已被封禁                             |

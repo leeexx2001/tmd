@@ -2,6 +2,7 @@ package twitter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -82,15 +83,16 @@ func newConfiguredClient(authToken string, ct0 string) *resty.Client {
 	// 错误检查
 	client.OnAfterResponse(func(c *resty.Client, r *resty.Response) error {
 		if r.StatusCode() >= 400 {
-			body := string(r.Body())
-			if len(body) > 200 {
-				body = body[:200] + "...(truncated)"
-			}
+			body := utils.SummarizeHTTPBody(string(r.Body()), 200)
 			log.Debugf("[twitter] Response error endpoint=%s account=%s status=%d retry_after=%s body=%q",
 				endpointForLog(r.Request.URL), ClientNameForLog(c), r.StatusCode(), r.Header().Get("Retry-After"), logging.RedactSensitiveText(body))
 		}
 		if r.StatusCode() == http.StatusTooManyRequests {
-			setClientCooldown(c, cooldownFromResponse(r))
+			if isCloudflareRateLimit(r) {
+				noteCloudflareRateLimit()
+			} else {
+				setClientCooldown(c, cooldownFromResponse(r))
+			}
 		}
 		if err := CheckApiResp(r.Body()); err != nil {
 			if r.StatusCode() == http.StatusUnauthorized {
@@ -107,6 +109,9 @@ func newConfiguredClient(authToken string, ct0 string) *resty.Client {
 		if err := utils.CheckRespStatus(r); err != nil {
 			if r.StatusCode() == http.StatusUnauthorized {
 				SetClientError(c, err)
+			}
+			if isCloudflareRateLimit(r) {
+				err = fmt.Errorf("%w: %w", ErrCloudflareRateLimit, err)
 			}
 			return err
 		}
@@ -131,9 +136,9 @@ func newConfiguredClient(authToken string, ct0 string) *resty.Client {
 			}
 		}
 		// 其他 TCP 错误（非 TwitterApiError 或 HttpStatusError）
-		_, ok := err.(*TwitterApiError)
-		_, ok2 := err.(*utils.HttpStatusError)
-		return !ok && !ok2 && err != nil
+		var apiErr *TwitterApiError
+		var statusErr *utils.HttpStatusError
+		return !errors.As(err, &apiErr) && !errors.As(err, &statusErr) && err != nil
 	})
 
 	// 条件 2: Twitter API 错误（包括服务器内部错误）
@@ -141,8 +146,8 @@ func newConfiguredClient(authToken string, ct0 string) *resty.Client {
 		if r != nil && r.StatusCode() == http.StatusUnauthorized {
 			return false
 		}
-		v, ok := err.(*TwitterApiError)
-		if !ok {
+		var v *TwitterApiError
+		if !errors.As(err, &v) {
 			return false
 		}
 		// 服务器端错误都应该重试
@@ -474,6 +479,9 @@ func waitClientReady(ctx context.Context, cli *resty.Client, path string) error 
 		if rlWait := rateLimitWaitDuration(cli, path); rlWait > wait {
 			wait = rlWait
 		}
+		if cfWait := cloudflareCooldownRemaining(); cfWait > wait {
+			wait = cfWait
+		}
 		if wait <= 0 {
 			return nil
 		}
@@ -732,6 +740,9 @@ func waitGlobalCooldown(ctx context.Context) error {
 		globalCooldownMu.Lock()
 		until := globalCooldownUntil
 		globalCooldownMu.Unlock()
+		if cfUntil := cloudflareLimitDeadline(); cfUntil.After(until) {
+			until = cfUntil
+		}
 		if until.IsZero() || !time.Now().Before(until) {
 			return nil
 		}

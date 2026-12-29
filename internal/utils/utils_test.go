@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-resty/resty/v2"
 	log "github.com/sirupsen/logrus"
@@ -987,9 +989,77 @@ func TestIsStatusCode(t *testing.T) {
 }
 
 func TestHttpStatusError_Error(t *testing.T) {
-	err := &HttpStatusError{Code: 404, Msg: "Not Found"}
-	assert.Contains(t, err.Error(), "404")
-	assert.Contains(t, err.Error(), "Not Found")
+	t.Run("plain message", func(t *testing.T) {
+		err := &HttpStatusError{Code: 404, Msg: "Not Found"}
+		assert.Equal(t, "HTTP Error: 404 Not Found", err.Error())
+	})
+
+	t.Run("empty message omits trailing space", func(t *testing.T) {
+		err := &HttpStatusError{Code: 429, Msg: "   \n\t "}
+		assert.Equal(t, "HTTP Error: 429", err.Error())
+	})
+
+	t.Run("cloudflare 1015 HTML summarizes key fields", func(t *testing.T) {
+		body := `<!doctype html>
+<!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]-->
+<!--[if IE 7]>    <html class="no-js ie7 oldie" lang="en-US"> <![endif]-->
+<!--[if IE 8]>    <html class="no-js ie8 oldie" lang="en-US"> <![endif]-->
+<!--[if gt IE 8]><!-->
+<html class="no-js" lang="en-US">
+    <!--<![endif]-->
+    <head>
+        <title>Access denied | x.com used Cloudflare to restrict access | x.com | Cloudflare</title>
+        <script>console.log("ignore me");</script>
+    </head>
+    <body>
+        <h1><span>Error</span> <span>1015</span></h1>
+        <span>Ray ID: <strong>a7152bc25b2795ba</strong></span>
+    </body>
+</html>`
+		err := &HttpStatusError{Code: 429, Msg: body}
+		got := err.Error()
+		assert.Equal(t, "HTTP Error: 429 [HTML] Access denied | x.com used Cloudflare to restrict access | x.com | Cloudflare - Error 1015 (Ray ID: a7152bc25b2795ba)", got)
+		assert.NotContains(t, got, "\n")
+		assert.NotContains(t, got, "<!--[if")
+		assert.NotContains(t, got, "<title>")
+	})
+}
+
+func TestSummarizeHTTPBody(t *testing.T) {
+	t.Run("deduplicates identical title and heading", func(t *testing.T) {
+		body := `<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>`
+		assert.Equal(t, "[HTML] 502 Bad Gateway", SummarizeHTTPBody(body, 256))
+	})
+
+	t.Run("strips script style and tags when title and heading are absent", func(t *testing.T) {
+		body := "\ufeff" + `<!doctype html><html><head><style>.a{color:red}</style><script>alert(1)</script></head><body><!-- note --><p>Service &amp; API   unavailable</p></body></html>`
+		assert.Equal(t, "[HTML] Service & API unavailable", SummarizeHTTPBody(body, 256))
+	})
+
+	t.Run("does not misclassify JSON containing HTML tags", func(t *testing.T) {
+		body := "{\n  \"errors\": [{\"message\": \"<title>not html</title>\"}]\n}"
+		got := SummarizeHTTPBody(body, 256)
+		assert.Equal(t, `{ "errors": [{"message": "<title>not html</title>"}] }`, got)
+		assert.False(t, strings.HasPrefix(got, "[HTML]"))
+	})
+
+	t.Run("collapses whitespace and truncates multi-byte UTF-8 by rune", func(t *testing.T) {
+		body := "错误第一行\n  第二行\t" + strings.Repeat("限流测试", 80)
+		got := SummarizeHTTPBody(body, 20)
+		assert.True(t, utf8.ValidString(got))
+		assert.NotContains(t, got, "\n")
+		assert.True(t, strings.HasSuffix(got, "...(truncated)"))
+		prefix := strings.TrimSuffix(got, "...(truncated)")
+		assert.Equal(t, 20, utf8.RuneCountInString(prefix))
+	})
+
+	t.Run("preserves Cloudflare Ray ID when HTML summary exceeds maxRunes", func(t *testing.T) {
+		body := `<html><head><title>` + strings.Repeat("Access denied ", 20) + `</title></head><body><h1>Error 1015</h1><p>Ray ID: a7152bc25b2795ba</p></body></html>`
+		got := SummarizeHTTPBody(body, 80)
+		assert.True(t, strings.HasPrefix(got, "[HTML] "))
+		assert.Contains(t, got, "...(truncated)")
+		assert.True(t, strings.HasSuffix(got, " (Ray ID: a7152bc25b2795ba)"))
+	})
 }
 
 func TestStripAvatarSuffix(t *testing.T) {

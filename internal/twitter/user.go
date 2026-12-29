@@ -371,6 +371,10 @@ func FollowUser(ctx context.Context, client *resty.Client, user *User) error {
 		if GetClientError(client) != nil || !IsRetryableAPIError(err) {
 			return err
 		}
+		if isCloudflareRateLimitError(err) {
+			transientAttempts = 0
+			continue
+		}
 		if clientCooldownRemaining(client) > 0 || rateLimitWaitDuration(client, endpointPath) > 0 {
 			// 冷却/限流有明确恢复时间，等待后继续，不计入瞬时失败上限。
 			transientAttempts = 0
